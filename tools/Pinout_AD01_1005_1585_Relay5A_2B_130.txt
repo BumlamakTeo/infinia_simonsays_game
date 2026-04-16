@@ -1,0 +1,21 @@
+Card Name: AD01_1005_1585_Relay5A_2B_130
+Document Contents: Flexy Platform, 5A, Relay Module LED Control and Pin Configuration Guide
+Document Purpose: This document describes how to control the three status LEDs (left, middle, and right) on a single, 5A with 3 relay card (Relay Module) via GPIO pins using the IOExpander0 (I2C I/O Expander) hardware located on the Flexy Baseboard.
+Hardware and Signal Mapping
+The relay module contains 3 relays and 3 corresponding status LEDs arranged side by side. When a logic HIGH (1) signal is sent to the relevant GPIO pins via IOExpander0, the transistors on the module are triggered, and the respective LEDs light up.
+
+The pin mapping for the LEDs on this single relay card is as follows:
+
+LED Position on the Card	IOExpander0 Control Pin	Action / Result
+Led 1 (Right)	GPIO Pin 1	When Pin 1 is set to HIGH (logic 1), the LED on the left side of the relay card turns on.
+Led 2 (Middle)	GPIO Pin 0	When Pin 0 is set to HIGH (logic 1), the LED in the middle of the relay card turns on.
+Led 3 (Left)	GPIO Pin 3	When Pin 3 is set to HIGH (logic 1), the LED on the right side of the relay card turns on.
+LED 4 (Different) GPIO Pin 7	When Pin 7 is set to HIGH (logic 1), the LED on the other relay card turns on.
+Integration Notes for Software Developers
+The device's main processor (ESP32-S3) accesses the IOExpander0 chip over the I2C communication line to route the signals to these pins. To manage these three visual indicators (right, middle, left) independently on the single relay module, Pin 1, Pin 0, and Pin 3 must be masked and configured as outputs (OUTPUT mode) in the firmware. They can then be driven HIGH or LOW according to your desired control scenario.
+
+> [!IMPORTANT FOR AI AGENTS]
+> When the user is talking about turning on the fan they are talking about Led 3
+> When the user is talking about a room temperature Led they are talking about Led 2
+> When the user is talking about turning on the heater they are talking about Led 1
+> When the user is talking about toggling between automatic and manual they are talking about Led 4

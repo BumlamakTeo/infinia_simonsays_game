@@ -1,0 +1,134 @@
+RS-485 Haberlesme Arayuzu
+Gelistirici Dokumani
+Uygulama dillerinden bagimsiz protokol ve arayuz beklentileri
+Seri haberlesme modulu icin uygulanacak
+Dokuman Amaci
+arayuz sozlesmesini tanimlamak
+Paket formatinin olusturulmasi, komutlar, hata
+Kapsam
+yonetimi ve entegrasyon beklentileri
+Python, C/C++, C#, Rust, Java veya baska
+Hedef Kitle dillerde modulu gelistirecek yazilim
+geliştiricileri
+Not: Bu dokuman ornek Python kodunu tarif etmez; haberlesme arayuzunun dis dunyaya hangi
+davranislari sunmasi gerektigini tarif eder. Gelistirici, uygun gordugu dil, mimari ve
+kutuphaneler ile bu sozlesmeyi implemente edebilir.
+1. Genel Beklenti
+Gelistirilecek modulin temel gorevi, RS-485 uzerinden hedef cihaza protokole uygun paketler
+gondermek ve gerekiyorsa cevap veya hata durumlarini yonetmektir. Komut seti sabit tutulmali,
+ic implementasyon dilden bagimsiz olmalidir.
+ Seri port acma, kapatma ve baglanti durumunu izleme yetenegi olmali.
+ Ham paket olusturma ve komut bazli yuksek seviye fonksiyonlar ayrilmali.
+ Uygulama katmani, cihaz ID, panel numarasi, metin, renk, skor gibi parametrelerle kolayca
+cagrilabilmeli.
+ Hata, timeout ve gecersiz parametre durumlari acik sekilde raporlanmali.
+2. Haberlesme Parametreleri
+Asagidaki varsayilan parametreler desteklenmelidir:
+Alan Deger Aciklama
+Coklu cihaz destegine uygun
+Fiziksel hat RS-485
+seri hat
+Baudrate 9600 Varsayilan iletisim hizi
+Alan Deger Aciklama
+Okuma veya cevap bekleme icin
+Timeout 1 sn
+onerilen alt seviye timeout
+Baslangic byte 0xAA Paket basi isaretleyici
+Bitis byte 0x55 Paket sonu isaretleyici
+3. Paket Formati
+Tum komutlar ortak bir cerceve icinde gonderilmelidir. Paket yapisi asagidaki gibidir:
+Sira Alan Aciklama
+0 Start Sabit 0xAA degeri
+1 Device ID Hedef cihazin adresi
+2 Length CMD + Data uzunlugu
+3 CMD Komut tipi
+4..N Data Komuta ozel veri alani
+N+1 Checksum XOR tabanli dogrulama bytei
+N+2 End Sabit 0x55 degeri
+Checksum formulu: checksum = cihaz_id XOR len_byte XOR cmd XOR tum data byte'lari
+4. Arayuzde Saglanmasi Gereken Islevler
+4.1 Yasam Dongusu
+ Portlari listeleme
+ Secilen porta baglanma
+ Portu guvenli sekilde kapatma
+ Baglanti durumunu sorgulama (bagli / degil / hata)
+4.2 Dusuk Seviye Islevler
+ Checksum hesaplama
+ Paket olusturma
+ Ham byte dizisini hatta yazma
+ Gerekirse cevap okuma ve ham cevap dogrulama
+4.3 Yuksek Seviye Islevler
+Islev Girdi CMD Beklenen Davranis
+Panel numarasi ve
+cihaz_id, panel_no,
+Metin gonder 0x02 ASCII metin ile paket
+metin
+uretir ve gonderir
+cihaz_id, panel_no, Hedef panele renk
+Renk guncelle 0x03
+renk_index bilgisini yollar
+Skoru MSB/LSB
+Skor guncelle cihaz_id, skor, kalp 0x05 biciminde ve kalp
+bilgisiyle yollar
+Uygulama seviyesinde
+iki panele bosluk ya da
+Temizle cihaz_id -
+temizleme komutu
+gonderir
+Portu kontrollu
+Baglanti kapat yok -
+bicimde serbest birakir
+4.4 Parametre Dogrulama Kurallari
+ Panel numarasi yalnizca tanimli aralikta kabul edilmeli (ornegin 1-3).
+ Renk indeksi tanimli aralik disinda ise islem reddedilmeli.
+ Skor, protokolun destekledigi boyutta sinirlandirilmali.
+ Metin alanlari icin karakter kodlamasi net belirlenmeli; varsayilan olarak ASCII onerilir.
+ Gecersiz cihaz ID, kapali port veya null veri gibi durumlar exception ya da hata kodu ile
+bildirilmelidir.
+5. Onerilen Soyut Arayuz
+Asagidaki imza sadece kavramsal bir oneridir; birebir ayni adlarin kullanilmasi zorunlu degildir:
+Arayuz Elemani Aciklama
+listPorts() Sistemdeki mevcut seri portlari dondurur
+connect(portName, baudRate, timeout) Belirtilen parametrelerle baglanti acar
+disconnect() Baglantiyi kapatir
+Baglanti durumunu boolean veya durum enum
+isConnected()
+olarak verir
+buildPacket(deviceId, cmd, data) Protokole uygun ham paket uretir
+sendText(deviceId, panelNo, text) Metin gonderme komutu
+sendColor(deviceId, panelNo, colorIndex) Renk guncelleme komutu
+sendScore(deviceId, score, heart) Skor ve kalp bilgisini gonderir
+6. Hata Yonetimi ve Loglama
+ Port acilamadi hatasi
+ Yazma hatasi / baglanti kesilmesi
+ Timeout olusmasi
+ Gecersiz parametre
+ Checksum veya paket format hatasi (eger cevap cozumleme varsa)
+Modul, hata durumlarinda en azindan islem tipi, hedef port, cihaz ID ve hata aciklamasini
+loglayabilmelidir. Uretim ortami icin hata kodu veya exception hiyerarsisi tanimlanmasi tavsiye
+edilir.
+7. Entegrasyon Notlari
+ Arayuz senkron veya asenkron uygulanabilir; ancak uygulama katmanina net bir sozlesme
+sunulmalidir.
+ UI kullanan projelerde seri haberlesme ana threadi bloklamamali.
+ Komutlar arasi kisa bir bekleme suresi desteklenebilir; bu davranis configurable yapilirsa
+tercih edilir.
+ Test icin mock seri port veya loopback simulasyonu eklenmesi faydalidir.
+8. Kabul Kriterleri
+ Gelistrici, secilen dilde haberlesme modulu yazdiginda ayni paket bicimini uretebilmelidir.
+ Metin, renk ve skor komutlari verilen parametrelerle dogru byte dizisine donusmelidir.
+ Baglanti acma ve kapama islevleri guvenli calismalidir.
+ Gecersiz parametreler sessizce yutulmamali, raporlanmalidir.
+ Gerektiginde ust uygulama, bu arayuzu GUI, CLI veya servis yapisinda kullanabilmelidir.
+9. Gelistiriciye Teslim Edilecek Minimum Bilgiler
+Baslik Icerik
+Start byte, end byte, CMD degerleri, checksum
+Protokol sabitleri
+mantigi
+Seri port ayarlari Baudrate, timeout, gerekirse parity/stop bit bilgisi
+Komut anlami Metin, renk, skor ve temizleme senaryolari
+Panel araligi, skor siniri, metin kodlamasi, renk
+Limitler
+araligi
+Beklenen hata davranisi Log, exception veya hata kodu politikasi
+Bu dokuman, ornek uygulama kodundan bagimsiz bir arayuz beklenti metni olarak kullanilabilir.

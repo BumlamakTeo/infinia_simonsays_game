@@ -1,0 +1,270 @@
+Flexy Hardware + Firmware Overview (for AI Coding Tools)
+1) What Flexy is (physical architecture)
+
+Flexy is a modular embedded platform built around a Baseboard (main controller + common buses + power distribution) and a set of plug-in modules (communication, sensing, power, and actuation).
+
+On the Baseboard you’ll find:
+
+An ESP32 class SoC (e.g., ESP32-S3) as the primary application processor and connectivity brain. 
+
+Baseboard
+
+A shared internal RS-485 bus that enables an “internal Modbus RTU” network for many expansion modules. 
+
+architecture
+
+A shared I²C bus (exposed as ESP_MDL_SCL / ESP_MDL_SDA) for modules that are not Modbus-based (or for auxiliary functions). 
+
+Baseboard
+
+The architecture is designed so modules can be:
+
+Modbus RTU modules on the internal RS-485 bus, or
+
+Direct-control modules driven by Baseboard GPIO/I²C/etc. (no Modbus)
+
+2) Baseboard ↔ Module communication paths
+A) Internal Modbus RTU over RS-485 (common expansion backbone)
+
+Flexy supports an Internal Modbus RTU concept. 
+
+architecture
+
+
+The Baseboard exposes RS-485 lines for modules (examples in schematics include ESP_MDL_RS485_A / ESP_MDL_RS485_B). 
+
+Baseboard
+
+The Baseboard includes an RS-485 transceiver (example: ISL83485IBZ-T) on that bus. 
+
+Baseboard
+
+The high-level system goal is to support many Modbus peripherals (architecture mentions “Up to 64 MODBUS peripheral extension”). 
+
+architecture
+
+How to think about it in firmware
+
+The ESP runs a Modbus master (RTU) over a UART + RS-485 driver-enable pin (direction control line exists on the Baseboard as ESP_RS485_DIR). 
+
+Baseboard
+
+Each Modbus module has a slave address; you periodically poll registers / write coils/registers.
+
+Use Modbus when:
+
+You need robust multi-drop expansion
+
+The module is designed as a “smart peripheral” with its own microcontroller or Modbus interface
+
+B) Direct-control modules (no Modbus)
+
+Some modules are not Modbus RTU devices and are controlled directly from the Baseboard using:
+
+GPIO (digital enable lines, PWM, interrupts)
+
+I²C (sensors / power managers / battery gauges / etc.)
+
+(Sometimes SPI/UART depending on module design)
+
+The Baseboard design exposes many application IOs (e.g., ESP_ADV_IOx lines) that can be routed to module connectors. 
+
+Baseboard_mini
+
+Additionally, the Baseboard (and Baseboard Mini) include signals for module boot/reset/interrupt control via IO expander nets such as IOEXP1_MDLx_BOOT, IOEXP1_MDLx_RST, IOEXP1_MDLx_INT…. 
+
+Baseboard_mini
+
+
+This means the platform can orchestrate module lifecycle actions like:
+
+detect the module
+
+reset it
+
+force boot modes (where applicable)
+
+manage interrupts
+
+3) Non-Modbus modules you should treat as “direct Baseboard control”
+Relay modules (5A, 10A, SSR 1A)
+
+Relay modules are directly driven by Baseboard digital control lines (not Modbus).
+
+You’ll see explicit enable nets on the relay schematics:
+
+Relay 5A exposes RELAY1_EN, RELAY2_EN, RELAY3_EN on its connector pins. 
+
+Relay_5A
+
+Relay 10A exposes RELAY1_EN, RELAY2_EN similarly. 
+
+Relay_10A
+
+Relay SSR 1A exposes RELAY1_EN … RELAY4_EN. 
+
+Relay_SSR_1A
+
+Firmware implication
+
+These relays are toggled by setting the corresponding enable GPIO(s).
+
+There is no register map or Modbus addressing for these; it’s direct IO control.
+
+IMU module
+
+The IMU module is also treated as direct Baseboard control (not Modbus). In practice, an IMU is typically an I²C (or SPI) sensor. On Flexy, the presence of the shared module I²C bus (ESP_MDL_SCL/SDA) is the natural place for it. 
+
+Baseboard
+
+So the control model is:
+
+configure the I²C bus on the ESP
+
+probe the IMU address(es)
+
+read sensor registers directly
+
+(If your IMU uses SPI instead of I²C, the same “direct peripheral” idea applies; the key point is: it is not Modbus.)
+
+4) Power modules: 1-cell and 2-cell charger modules via I²C
+
+Power-related modules provide battery and charging telemetry directly to the ESP over I²C.
+
+A concrete example is the Battery Manager / Power module showing:
+
+SCL and SDA pins on a connector (J13)
+
+
+Battery_manager_power_module
+
+Firmware implication
+
+Treat charger / battery telemetry as an I²C device:
+
+read SoC/voltage/current/charge state registers
+
+
+
+Battery_manager_power_module
+
+The Baseboard exposes the I²C lines used for module communication (ESP_MDL_SCL/SDA). 
+
+Baseboard
+
+5) “Is module communication JSON?” (No — it’s optional)
+
+Communication between the ESP and modules is not required to be JSON.
+
+You can use:
+
+Binary / custom frames (efficient, small, fastest)
+
+JSON at the application layer (human-readable, easier debugging/logging)
+
+A common practical approach:
+
+Use compact binary for real-time control loops / high-frequency data
+
+Use JSON for:
+
+diagnostics
+
+configuration payloads
+
+logs / traces
+
+integration with higher-level tooling
+
+Example application-level JSON (human readable):
+
+{ "type": "relay", "channel": 1, "state": "on" }
+
+Example compact custom frame (binary):
+
+[msg_type=0x10][channel=0x01][state=0x01]
+
+
+
+Firmware Development Notes (repository + build workflows)
+6) ESP side (ESP-IDF)
+
+You can use the ESP-IDF framework without artificial limitations (FreeRTOS tasks, components, drivers, networking stack, etc.).
+
+Infinia’s Flexy library definitions for the ESP live in:
+
+infinia_sdk/infinia.hh
+
+infinia_sdk/InfiniaSdkTypes.hh
+
+For build + flash on ESP, use:
+
+tools/build_flash.py
+
+For save uart debug log use:
+
+tools/log_esp.py
+
+
+How to think about the ESP application
+
+owns high-level application logic
+
+manages connectivity (MQTT/HTTP/etc.)
+
+orchestrates modules via:
+
+Modbus RTU master on RS-485 (for Modbus modules)
+
+GPIO/I²C direct access (for relays, IMU, power modules, etc.)
+
+7) STM32G0 side (FreeRTOS + STM32duino layer)
+
+Flexy also includes an STM32G0 development environment:
+
+Runs on FreeRTOS
+
+Provides an STM32duino-like wrapper with Arduino-style setup() and loop() functions
+
+But you are not limited to Arduino style — you can use full FreeRTOS primitives (tasks, queues, timers, ISRs, semaphores) directly.
+
+Infinia’s Flexy libraries for STM32G0 are located at:
+
+sdk/infinia.hh
+
+sdk/infiniauserapp.hh
+
+To build/flash/run STM32 code, use:
+
+tools/build_flash_run.py
+
+For save uart debug log use:
+
+tools/log_g0.py
+
+How to think about STM32G0 in the system
+
+typically used for time-critical IO, deterministic control, waveform generation, etc. (as hinted by architecture blocks around STM32G0 I/O / waveform / motor control). 
+
+architecture
+
+can act as a local real-time coprocessor while ESP handles connectivity + orchestration
+
+Practical mental model (summary)
+
+Modbus modules: share RS-485 bus, addressed, polled; scalable (architecture targets large peripheral counts). 
+
+architecture
+
+Direct modules (Relay 5A/10A/SSR 1A, IMU, power/charger): driven directly by GPIO/I²C; no Modbus stack required. 
+
+Relay_5A
+
+ 
+
+Relay_SSR_1A
+
+ 
+
+Battery_manager_power_module
+

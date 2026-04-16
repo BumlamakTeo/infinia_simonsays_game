@@ -1,0 +1,24 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "Generate Production Firmware",
+            "type": "shell",
+            "command": "${config:idf.pythonBinPath} ${workspaceFolder}\\scripts\\production\\generate_production_firmware.py @PROJECT_NAME@",
+            "windows": {
+                "command": "${config:idf.pythonBinPathWin} ${workspaceFolder}\\scripts\\production\\generate_production_firmware.py @PROJECT_NAME@",
+                "options": {
+                    "env": {
+                        "PATH": "${env:PATH};${config:idf.customExtraPaths}"
+                    }
+                }
+            },
+            "options": {
+                "env": {
+                    "PATH": "${env:PATH}:${config:idf.customExtraPaths}"
+                }
+            },
+            "problemMatcher": []
+        },
+    ]
+}

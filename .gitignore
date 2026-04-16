@@ -1,0 +1,40 @@
+# Managed Componenets
+**/managed_components/
+
+#build file
+**/build/
+
+# VSCode
+**/.vscode/
+
+# Debug Logs
+**/debug.log
+
+# Dependency lock
+**/dependencies.lock
+
+# sdkconfigs
+**/sdkconfig.old
+**/sdkconfig
+sdkconfig*
+
+# Build artifacts and temps
+*.bin
+*.elf
+*.map
+*.uf2
+.ninja*
+CMakeFiles/
+CMakeCache.txt
+**/.cache/
+# OS generated
+.DS_Store
+Thumbs.db
+ehthumbs.db
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+env/
