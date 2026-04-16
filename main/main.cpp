@@ -723,39 +723,27 @@ void OnModbusMessage(std::uint8_t slave_id, std::string_view msg) {
             
             // Execute actions only when button is PRESSED ("high")
             if (strcmp(state, "high") == 0) {
-              if (button_num == 1) { // Toggle LED mode
-                g_led_mode_idx = (g_led_mode_idx + 1) % NUM_LED_MODES;
-                ESP_LOGI("BUTTONS", "LED Mode: %s", g_led_modes[g_led_mode_idx].name);
-                sendLedPattern(g_led_mode_idx, g_led_palette[g_led_color_idx]);
-              } else if (button_num == 2) { // Toggle LED color
-                g_led_color_idx = (g_led_color_idx + 1) % 7;
-                sendLedPattern(g_led_mode_idx, g_led_palette[g_led_color_idx]);
-              } else if (button_num == 3) { // Toggle Screen color
+              if (button_num == 1) { // Clear all panels
+                for (int d = 1; d <= 2; d++) {
+                  for (int p = 1; p <= 2; p++) {
+                    clearDisplay(d, p);
+                  }
+                }
+              } else if (button_num == 2) { // Cycle panel color for all 4 panels
                 g_screen_color_idx = (g_screen_color_idx + 1) % 7;
                 for (int d = 1; d <= 2; d++) {
                   for (int p = 1; p <= 2; p++) {
                     sendDisplayColor(d, p, g_screen_color_idx);
                   }
                 }
-              } else if (button_num == 4) { // Clear score and hearts (not text)
-                g_display_score = 0;
-                g_display_hearts = 0;
-                for (int d = 1; d <= 2; d++) {
-                  sendDisplayScore(d, 0, 0);
-                }
-              } else if (button_num == 5) { // Increase hearts (0-4 wrap)
-                g_display_hearts++;
-                if (g_display_hearts > 4) {
-                  g_display_hearts = 0;
-                }
-                sendDisplayScore(1, g_display_score, g_display_hearts);
-                sendDisplayScore(2, g_display_score, g_display_hearts);
-                ESP_LOGI("BUTTONS", "Scoreboard Updated: Hearts=%d", g_display_hearts);
-              } else if (button_num == 6) { // Increase score
-                g_display_score += 100;
-                sendDisplayScore(1, g_display_score, g_display_hearts);
-                sendDisplayScore(2, g_display_score, g_display_hearts);
-                ESP_LOGI("BUTTONS", "Scoreboard Updated: Score=%d", g_display_score);
+              } else if (button_num == 3) { // "olmus" on screen 1, panel 2
+                sendDisplayText(1, 2, "olmus");
+              } else if (button_num == 4) { // "nasil" on screen 1, panel 1
+                sendDisplayText(1, 1, "nasil");
+              } else if (button_num == 5) { // "bey" on screen 2, panel 2
+                sendDisplayText(2, 2, "bey");
+              } else if (button_num == 6) { // "Tugay" on screen 2, panel 1
+                sendDisplayText(2, 1, "Tugay");
               }
             }
           }
