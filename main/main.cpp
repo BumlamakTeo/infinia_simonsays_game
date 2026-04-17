@@ -21,17 +21,19 @@ void OnModbusMessage(std::uint8_t slave_id, std::string_view msg);
 
 // ============================================================
 // RS-485 LED Display constants & helpers
-// 0-indexed API Slot IDs (used for sending messages and configuring Modbus framework)
-static constexpr std::uint8_t DISPLAY_SLOT      {0}; // Slot 1
-static constexpr std::uint8_t LED_INOUT_SLOT    {1}; // Slot 2
-static constexpr std::uint8_t BUTTON_1_SLOT     {6}; // Slot 7
-static constexpr std::uint8_t BUTTON_2_SLOT     {7}; // Slot 8
+// 0-indexed API Slot IDs (used for sending messages and configuring Modbus
+// framework)
+static constexpr std::uint8_t DISPLAY_SLOT{0};   // Slot 1
+static constexpr std::uint8_t LED_INOUT_SLOT{1}; // Slot 2
+static constexpr std::uint8_t BUTTON_1_SLOT{6};  // Slot 7
+static constexpr std::uint8_t BUTTON_2_SLOT{7};  // Slot 8
 
-// 1-indexed Hardware Modbus IDs (used for reading incoming packets in OnModbusMessage)
-static constexpr std::uint8_t DISPLAY_HW_ID      {DISPLAY_SLOT + 1};     // 1
-static constexpr std::uint8_t LED_INOUT_HW_ID    {LED_INOUT_SLOT + 1};   // 2
-static constexpr std::uint8_t BUTTON_1_HW_ID     {BUTTON_1_SLOT + 1};    // 7
-static constexpr std::uint8_t BUTTON_2_HW_ID     {BUTTON_2_SLOT + 1};    // 8
+// 1-indexed Hardware Modbus IDs (used for reading incoming packets in
+// OnModbusMessage)
+static constexpr std::uint8_t DISPLAY_HW_ID{DISPLAY_SLOT + 1};     // 1
+static constexpr std::uint8_t LED_INOUT_HW_ID{LED_INOUT_SLOT + 1}; // 2
+static constexpr std::uint8_t BUTTON_1_HW_ID{BUTTON_1_SLOT + 1};   // 7
+static constexpr std::uint8_t BUTTON_2_HW_ID{BUTTON_2_SLOT + 1};   // 8
 static constexpr std::uint8_t RS485_START_BYTE{0xAA};
 static constexpr std::uint8_t RS485_END_BYTE{0x55};
 static constexpr std::uint8_t CMD_SEND_TEXT{0x02};
@@ -131,7 +133,8 @@ static void configureRS485Bridge() {
   std::string json;
   serializeJson(doc, json);
 
-  ESP_LOGI(TAG_DISPLAY, "Configuring RS-485 bridge (9600 8N1) [msg:%lu]", (unsigned long)msgId);
+  ESP_LOGI(TAG_DISPLAY, "Configuring RS-485 bridge (9600 8N1) [msg:%lu]",
+           (unsigned long)msgId);
   Infinia.sendMessageToSlave(DISPLAY_SLOT, std::move(json));
 }
 
@@ -148,7 +151,8 @@ static void initInOutModule(std::uint8_t slaveId) {
   JsonObject data = doc.createNestedObject("data");
   JsonObject analogInput = data.createNestedObject("analog_input");
 
-  // Pressed: 12V. Not pressed: 0V. Lower boundaries drastically to beat the RC curve delay!
+  // Pressed: 12V. Not pressed: 0V. Lower boundaries drastically to beat the RC
+  // curve delay!
   const char *channels[] = {"channel_1", "channel_2", "channel_3"};
   for (const char *ch : channels) {
     JsonObject chObj = analogInput.createNestedObject(ch);
@@ -169,41 +173,42 @@ static void initInOutModule(std::uint8_t slaveId) {
 // --------------- LED Pattern / UI State --------------------
 
 static const uint8_t g_led_palette[][3] = {
-   {255, 0, 0},   // 0: Red
-   {0, 255, 0},   // 1: Green
-   {0, 0, 255},   // 2: Blue
-   {255, 255, 0}, // 3: Yellow
-   {0, 255, 255}, // 4: Cyan
-   {255, 0, 255}, // 5: Magenta
-   {255, 255, 255} // 6: White
+    {255, 0, 0},    // 0: Red
+    {0, 255, 0},    // 1: Green
+    {0, 0, 255},    // 2: Blue
+    {255, 255, 0},  // 3: Yellow
+    {0, 255, 255},  // 4: Cyan
+    {255, 0, 255},  // 5: Magenta
+    {255, 255, 255} // 6: White
 };
 static int g_led_color_idx = 1; // Green
 
 // Each LED mode: name, recommended period_ms, whether it uses the color param
 struct LedMode {
-  const char* name;
+  const char *name;
   int period_ms;
   bool uses_color;
 };
 
 static const LedMode g_led_modes[] = {
-  {"solid",         0,   true },  //  0
-  {"blink",         1000, true },  //  1
-  {"knight_rider",  30,  true },  //  2
-  {"rainbow_wave",  20,  false},  //  3
-  {"fire",          50,  false},  //  4
-  {"meteor_rain",   30,  true },  //  5
-  {"ripple",        40,  true },  //  6
-  {"noise",         60,  true },  //  7
-  {"breathe",       5,   true },  //  8
-  {"police",        100, false},  //  9
-  {"bounce",        40,  true },  // 10
-  {"twinkle",       80,  true },  // 11
-  {"comet",         25,  true },  // 12
-  {"theater_chase", 80,  true },  // 13
-  {"off",           0,   false},  // 14
+    {"solid", 0, true},          //  0
+    {"blink", 1000, true},       //  1
+    {"knight_rider", 30, true},  //  2
+    {"rainbow_wave", 20, false}, //  3
+    {"fire", 50, false},         //  4
+    {"meteor_rain", 30, true},   //  5
+    {"ripple", 40, true},        //  6
+    {"noise", 60, true},         //  7
+    {"breathe", 5, true},        //  8
+    {"police", 100, false},      //  9
+    {"bounce", 40, true},        // 10
+    {"twinkle", 80, true},       // 11
+    {"comet", 25, true},         // 12
+    {"theater_chase", 80, true}, // 13
+    {"off", 0, false},           // 14
 };
-static constexpr int NUM_LED_MODES = sizeof(g_led_modes) / sizeof(g_led_modes[0]);
+static constexpr int NUM_LED_MODES =
+    sizeof(g_led_modes) / sizeof(g_led_modes[0]);
 static int g_led_mode_idx = 0; // solid
 
 static int g_screen_color_idx = 0; // Screen color cycle
@@ -211,8 +216,8 @@ static int g_screen_color_idx = 0; // Screen color cycle
 static int g_display_score = 0;
 static int g_display_hearts = 0;
 
-static void sendLedPattern(int modeIdx, const uint8_t* rgb) {
-  const LedMode& mode = g_led_modes[modeIdx];
+static void sendLedPattern(int modeIdx, const uint8_t *rgb) {
+  const LedMode &mode = g_led_modes[modeIdx];
   std::uint32_t msgId = g_messageId++;
   DynamicJsonDocument doc(1024);
   JsonObject meta = doc.createNestedObject("meta");
@@ -230,7 +235,9 @@ static void sendLedPattern(int modeIdx, const uint8_t* rgb) {
     // "off" = solid black
     led["type"] = "solid";
     JsonArray color = led.createNestedArray("color");
-    color.add(0); color.add(0); color.add(0);
+    color.add(0);
+    color.add(0);
+    color.add(0);
   } else {
     led["type"] = mode.name;
     if (mode.period_ms > 0) {
@@ -238,17 +245,17 @@ static void sendLedPattern(int modeIdx, const uint8_t* rgb) {
     }
     if (mode.uses_color) {
       JsonArray color = led.createNestedArray("color");
-      color.add(rgb[0]); color.add(rgb[1]); color.add(rgb[2]);
+      color.add(rgb[0]);
+      color.add(rgb[1]);
+      color.add(rgb[2]);
     }
   }
 
   std::string json;
   serializeJson(doc, json);
 
-  ESP_LOGI(
-      "INOUT",
-      "LED pattern '%s' [msg:%lu]",
-      mode.name, (unsigned long)msgId);
+  ESP_LOGI("INOUT", "LED pattern '%s' [msg:%lu]", mode.name,
+           (unsigned long)msgId);
   Infinia.sendMessageToSlave(LED_INOUT_SLOT, std::move(json));
 }
 
@@ -381,7 +388,7 @@ static int cmd_led_clear(int argc, char **argv) {
     g_display_score = 0;
     g_display_hearts = 0;
   }
-  
+
   for (int d = startDev; d <= endDev; d++) {
     sendDisplayScore(d, 0, 0); // push 0s to the display score
     vTaskDelay(pdMS_TO_TICKS(50));
@@ -437,8 +444,97 @@ static int cmd_led_pattern(int argc, char **argv) {
   }
 
   g_led_mode_idx = found;
-  printf("Sending '%s' LED pattern to INOUT Module Slot 1...\n", g_led_modes[found].name);
+  printf("Sending '%s' LED pattern to INOUT Module Slot 1...\n",
+         g_led_modes[found].name);
   sendLedPattern(g_led_mode_idx, g_led_palette[g_led_color_idx]);
+  return 0;
+}
+
+static int cmd_inout_pwm(int argc, char **argv) {
+  if (argc < 3) {
+    printf("Usage: inout_pwm <channel 1-4> <duty_cycle> [frequency_hz]\n");
+    return 0;
+  }
+  int channel = atoi(argv[1]);
+  double duty = atof(argv[2]);
+  int freq = 50;
+  if (argc >= 4) {
+    freq = atoi(argv[3]);
+  }
+
+  std::uint32_t msgId = g_messageId++;
+  DynamicJsonDocument doc(512);
+  JsonObject meta = doc.createNestedObject("meta");
+  meta["subject"] = "configuration";
+  meta["version"] = 1;
+  meta["message_id"] = msgId;
+
+  JsonObject data = doc.createNestedObject("data");
+  JsonObject ls = data.createNestedObject("level_shifter");
+  std::string chName = "channel_" + std::to_string(channel);
+  JsonObject chObj = ls.createNestedObject(chName);
+
+  chObj["mode"] = "pwm";
+  chObj["frequency"] = freq;
+  chObj["duty_cycle"] = duty;
+
+  std::string json;
+  serializeJson(doc, json);
+
+  printf("Sending PWM command to INOUT slot %d, channel %d (%.2f%%, %dHz)...\n",
+         LED_INOUT_SLOT, channel, duty, freq);
+  Infinia.sendMessageToSlave(LED_INOUT_SLOT, std::move(json));
+
+  return 0;
+}
+
+static int cmd_servo(int argc, char **argv) {
+  if (argc < 2) {
+    printf("Usage: servo <angle 0-180> [channel 1-4]\n");
+    return 0;
+  }
+  int angle = atoi(argv[1]);
+  if (angle < 0)
+    angle = 0;
+  if (angle > 180)
+    angle = 180;
+
+  int channel = 1;
+  if (argc >= 3) {
+    channel = atoi(argv[2]);
+  }
+
+  // SG90 from diagram: 0.5ms = 0°, 2.5ms = 180°
+  // pulse_ms = 0.5 + (angle / 180.0) * 2.0
+  // duty_cycle = (pulse_ms / 20.0) * 100.0 = pulse_ms * 5.0
+  double pulse_ms = 0.5 + (angle / 180.0) * 2.0;
+  double duty_cycle = pulse_ms * 5.0;
+
+  printf("Setting Servo on INOUT slot %d, Channel %d to %d degrees (%.2f%% "
+         "duty cycle, %.2fms pulse)...\n",
+         LED_INOUT_SLOT, channel, angle, duty_cycle, pulse_ms);
+
+  std::uint32_t msgId = g_messageId++;
+  DynamicJsonDocument doc(512);
+  JsonObject meta = doc.createNestedObject("meta");
+  meta["subject"] = "configuration";
+  meta["version"] = 1;
+  meta["message_id"] = msgId;
+
+  JsonObject data = doc.createNestedObject("data");
+  JsonObject ls = data.createNestedObject("level_shifter");
+  std::string chName = "channel_" + std::to_string(channel);
+  JsonObject chObj = ls.createNestedObject(chName);
+
+  chObj["mode"] = "pwm";
+  chObj["frequency"] = 50;
+  chObj["duty_cycle"] = duty_cycle;
+
+  std::string json;
+  serializeJson(doc, json);
+
+  Infinia.sendMessageToSlave(LED_INOUT_SLOT, std::move(json));
+
   return 0;
 }
 
@@ -606,6 +702,22 @@ static void register_led_console_commands() {
       .func = &cmd_led_pattern,
       .argtable = nullptr};
   esp_console_cmd_register(&led_pattern_cmd);
+
+  esp_console_cmd_t inout_pwm_cmd = {
+      .command = "inout_pwm",
+      .help = "Set raw PWM duty cycle on an INOUT level shifter channel",
+      .hint = "<channel 1-4> <duty_cycle> [frequency_hz]",
+      .func = &cmd_inout_pwm,
+      .argtable = nullptr};
+  esp_console_cmd_register(&inout_pwm_cmd);
+
+  esp_console_cmd_t servo_cmd = {
+      .command = "servo",
+      .help = "Set servo angle (0-180) on an INOUT level shifter channel",
+      .hint = "<angle 0-180> [channel 1-4]",
+      .func = &cmd_servo,
+      .argtable = nullptr};
+  esp_console_cmd_register(&servo_cmd);
 }
 
 // --------------- Init Task ---------------
@@ -662,6 +774,10 @@ extern "C" void app_main(void) {
   printf("  led_scan     (find physical Modbus Slave ID)\n");
   printf("  led_init     (re-send RS-485 bridge config)\n");
   printf("  inout_init   (configure INOUT modules for buttons)\n");
+  printf("  inout_pwm    <channel 1-4> <duty_cycle> [freq]  (Level shifter "
+         "PWM)\n");
+  printf(
+      "  servo        <angle 0-180> [channel 1-4]        (Drive SG90 servo)\n");
   printf("  led_pattern  <solid|blink|knight_rider>         (WS2812 LED "
          "patterns)\n");
   printf("  led_text     <device_id> <panel_id> <text>      (0 = All)\n");
@@ -720,7 +836,7 @@ void OnModbusMessage(std::uint8_t slave_id, std::string_view msg) {
           if (slave_id == BUTTON_1_HW_ID || slave_id == BUTTON_2_HW_ID) {
             ESP_LOGW("BUTTONS", "--> BUTTON %d (Module %d) state: %s",
                      button_num, slave_id, state);
-            
+
             // Execute actions only when button is PRESSED ("high")
             if (strcmp(state, "high") == 0) {
               if (button_num == 1) { // Clear all panels
@@ -729,7 +845,8 @@ void OnModbusMessage(std::uint8_t slave_id, std::string_view msg) {
                     clearDisplay(d, p);
                   }
                 }
-              } else if (button_num == 2) { // Cycle panel color for all 4 panels
+              } else if (button_num ==
+                         2) { // Cycle panel color for all 4 panels
                 g_screen_color_idx = (g_screen_color_idx + 1) % 7;
                 for (int d = 1; d <= 2; d++) {
                   for (int p = 1; p <= 2; p++) {
