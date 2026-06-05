@@ -5,6 +5,12 @@
 // ***** Notes         :
 //--------------------------------------------------------------------
 
+// ============================================================
+// Feature Toggles — 1: enable, 0: disable
+// ============================================================
+#define ENABLE_ZIGBEE_EXAMPLE 0
+// ============================================================
+
 #include "driver/gpio.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -14,6 +20,7 @@
 #include <cstring>
 #include <esp_console.h>
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <iostream>
 #include <vector>
 
@@ -170,6 +177,7 @@ static void initInOutModule(std::uint8_t slaveId) {
   Infinia.sendMessageToSlave(slaveId, std::move(json));
 }
 
+
 // --------------- LED Pattern / UI State --------------------
 
 static const uint8_t g_led_palette[][3] = {
@@ -181,7 +189,6 @@ static const uint8_t g_led_palette[][3] = {
     {255, 0, 255},  // 5: Magenta
     {255, 255, 255} // 6: White
 };
-static int g_led_color_idx = 1; // Green
 
 // Each LED mode: name, recommended period_ms, whether it uses the color param
 struct LedMode {
@@ -209,14 +216,69 @@ static const LedMode g_led_modes[] = {
 };
 static constexpr int NUM_LED_MODES =
     sizeof(g_led_modes) / sizeof(g_led_modes[0]);
-static int g_led_mode_idx = 0; // solid
 
-static int g_screen_color_idx = 0; // Screen color cycle
 
-static int g_display_score = 0;
-static int g_display_hearts = 0;
+// ============================================================
+// Simon Says Game State
+// ============================================================
 
-static void sendLedPattern(int modeIdx, const uint8_t *rgb) {
+enum class GameState {
+  MAIN_MENU,     // Not playing, showing title
+  SHOW_SEQUENCE, // LED ring playing back colors
+  YELLOW_WINDOW, // 500ms window for yellow bonus press
+  WAIT_INPUT,    // Waiting for user to repeat sequence
+  ROUND_WIN,     // Brief celebration before next round
+  ROUND_FAIL,    // Wrong press — show penalty
+  GAME_OVER      // All hearts lost
+};
+
+enum class GameColor : uint8_t { RED = 0, GREEN = 1, BLUE = 2, YELLOW = 3 };
+
+static const uint8_t g_game_rgb[][3] = {
+    {255, 0, 0},  // RED
+    {0, 255, 0},  // GREEN
+    {0, 0, 255},  // BLUE
+    {255, 255, 0} // YELLOW
+};
+
+static const uint8_t g_purple_rgb[3] = {180, 0, 255}; // Wrong-press feedback
+
+static volatile GameState g_game_state = GameState::MAIN_MENU;
+static std::vector<GameColor> g_sequence; // Current round's full sequence
+static int g_seq_show_idx = 0;            // Index during playback
+static int g_seq_input_idx =
+    0; // Index during user recall (non-yellow items only)
+static int g_game_score = 0;
+static int g_game_hearts = 4;
+static int g_game_level = 1; // Round number (== sequence length)
+static volatile bool g_yellow_pressed = false;
+static volatile int64_t g_yellow_deadline_us = 0;
+static volatile bool g_early_press =
+    false; // Color button pressed during sequence playback
+
+// Task notification bits for game task
+static constexpr uint32_t NOTIFY_CORRECT_PRESS = (1 << 0);
+static constexpr uint32_t NOTIFY_WRONG_PRESS = (1 << 1);
+static constexpr uint32_t NOTIFY_GAME_STOP = (1 << 2);
+static TaskHandle_t g_game_task_handle = nullptr;
+
+static constexpr const char *TAG_GAME = "SIMON";
+static constexpr int STARTING_HEARTS = 4;
+static constexpr int POINTS_WRONG = 50;
+static constexpr int YELLOW_WINDOW_MS = 1000;
+static constexpr int INPUT_TIMEOUT_MS = 10000;
+static constexpr int BASE_HOLD_MS = 800;
+static constexpr int HOLD_DECREASE_PER_LEVEL = 50;
+static constexpr int MIN_HOLD_MS = 300;
+static constexpr int GAP_MS = 300;
+static constexpr int WIN_ANIM_MS = 2000;
+static constexpr int FAIL_ANIM_MS = 1000;
+
+// Build a list of "recall" indices (non-yellow) for the current sequence
+static std::vector<int> g_recall_indices;
+
+static void sendLedPattern(int modeIdx, const uint8_t *rgb,
+                           int custom_period_ms = -1) {
   const LedMode &mode = g_led_modes[modeIdx];
   std::uint32_t msgId = g_messageId++;
   DynamicJsonDocument doc(1024);
@@ -240,7 +302,9 @@ static void sendLedPattern(int modeIdx, const uint8_t *rgb) {
     color.add(0);
   } else {
     led["type"] = mode.name;
-    if (mode.period_ms > 0) {
+    if (custom_period_ms > 0) {
+      led["period_ms"] = custom_period_ms;
+    } else if (mode.period_ms > 0) {
       led["period_ms"] = mode.period_ms;
     }
     if (mode.uses_color) {
@@ -254,9 +318,44 @@ static void sendLedPattern(int modeIdx, const uint8_t *rgb) {
   std::string json;
   serializeJson(doc, json);
 
-  ESP_LOGI("INOUT", "LED pattern '%s' [msg:%lu]", mode.name,
-           (unsigned long)msgId);
+  ESP_LOGI("INOUT", "LED pattern '%s' [msg:%lu] json: %s", mode.name,
+           (unsigned long)msgId, json.c_str());
   Infinia.sendMessageToSlave(LED_INOUT_SLOT, std::move(json));
+}
+
+// --------------- Game LED helpers ---------------
+
+/**
+ * @brief Set the LED ring to a solid game color.
+ */
+static void setGameLed(GameColor color) {
+  const uint8_t *rgb = g_game_rgb[static_cast<uint8_t>(color)];
+  sendLedPattern(0 /* solid */, rgb);
+}
+
+/**
+ * @brief Turn the LED ring off.
+ */
+static void setGameLedOff() {
+  sendLedPattern(14 /* off */, g_led_palette[0]); // off mode ignores color
+}
+
+/**
+ * @brief Play purple blink on wrong press.
+ */
+static void playWrongAnimation() {
+  sendLedPattern(1 /* blink */,
+                 g_game_rgb[static_cast<uint8_t>(GameColor::RED)],
+                 100); // 100ms fast blink red
+}
+
+/**
+ * @brief Play rainbow wave on round win.
+ */
+static void playWinAnimation() {
+  sendLedPattern(1 /* blink */,
+                 g_game_rgb[static_cast<uint8_t>(GameColor::GREEN)],
+                 100); // 100ms fast blink green
 }
 
 // --------------- high-level display commands ---------------
@@ -274,13 +373,6 @@ static void sendDisplayText(std::uint8_t deviceId, std::uint8_t panel,
   sendRS485Hex(hex);
 }
 
-static void sendDisplayColor(std::uint8_t deviceId, std::uint8_t panel,
-                             std::uint8_t colorIndex) {
-  std::vector<std::uint8_t> data = {panel, colorIndex};
-  std::string hex = buildDisplayPacketHex(deviceId, CMD_SEND_COLOR, data);
-  sendRS485Hex(hex);
-}
-
 static void sendDisplayScore(std::uint8_t deviceId, std::uint16_t score,
                              std::uint8_t heart) {
   std::uint8_t msb = (score >> 8) & 0xFF;
@@ -294,431 +386,320 @@ static void clearDisplay(std::uint8_t deviceId, std::uint8_t panel) {
   sendDisplayText(deviceId, panel, "    ");
 }
 
-// --------------- ESP Console Commands ---------------
+// --------------- Game display helpers ---------------
 
-static int cmd_led_text(int argc, char **argv) {
-  if (argc < 4) {
-    printf("Usage: led_text <device_id> <panel_id> <text...>\n");
-    return 0;
-  }
-  int deviceIdParam = atoi(argv[1]);
-  int panelParam = atoi(argv[2]);
-  std::string text = argv[3];
-  for (int i = 4; i < argc; i++) {
-    text += " ";
-    text += argv[i];
-  }
+/**
+ * @brief Update the single game display (device 1) with score and hearts.
+ */
+static void updateGameDisplay() {
+  uint16_t scoreVal =
+      (g_game_score > 0) ? static_cast<uint16_t>(g_game_score) : 0;
+  sendDisplayScore(1, scoreVal, static_cast<uint8_t>(g_game_hearts));
+}
 
-  int startDev = (deviceIdParam == 0) ? 1 : deviceIdParam;
-  int endDev = (deviceIdParam == 0) ? 2 : deviceIdParam;
-  int startPanel = (panelParam == 0) ? 1 : panelParam;
-  int endPanel = (panelParam == 0) ? 2 : panelParam;
+/**
+ * @brief Show a status message on display 1, panel 1.
+ */
+static void showGameText(const char *text) { sendDisplayText(1, 1, text); }
 
-  for (int d = startDev; d <= endDev; d++) {
-    for (int p = startPanel; p <= endPanel; p++) {
-      ESP_LOGI(TAG_DISPLAY, "Sending Text to Device %d, Panel %d: \"%s\"", d, p,
-               text.c_str());
-      sendDisplayText(d, p, text);
-      vTaskDelay(pdMS_TO_TICKS(50));
+/**
+ * @brief Compute the hold time for the current level.
+ */
+static int holdMs() {
+  int ms = BASE_HOLD_MS - (g_game_level - 1) * HOLD_DECREASE_PER_LEVEL;
+  return (ms < MIN_HOLD_MS) ? MIN_HOLD_MS : ms;
+}
+
+static void showMainMenu() {
+  g_game_score = 0;
+  g_game_hearts = 0;
+  sendDisplayScore(1, 0, 0);
+  sendDisplayText(1, 1, "SIMON SAYS ");
+  clearDisplay(1, 2);
+  setGameLedOff();
+}
+
+// ============================================================
+// Game Task — runs the Simon Says game loop
+// ============================================================
+
+extern "C" void GameTask(void *arg) {
+  ESP_LOGI(TAG_GAME, "=== SIMON SAYS GAME STARTED ===");
+
+  // Seed random from microsecond timer
+  srand((unsigned)esp_timer_get_time());
+
+  g_game_score = 0;
+  g_game_hearts = STARTING_HEARTS;
+  g_game_level = 1;
+  g_sequence.clear();
+  g_recall_indices.clear();
+
+  updateGameDisplay();
+  showGameText("GO!");
+  vTaskDelay(pdMS_TO_TICKS(1500));
+
+  while (g_game_state != GameState::MAIN_MENU && g_game_state != GameState::GAME_OVER) {
+    // ── Generate sequence for this round ──
+    // Exactly g_game_level RGB colors + exactly 1 yellow inserted at a random
+    // position
+    g_sequence.clear();
+    g_recall_indices.clear();
+
+    // First, generate all RGB colors
+    for (int i = 0; i < g_game_level; i++) {
+      auto c = static_cast<GameColor>(rand() % 3); // R/G/B only
+      g_sequence.push_back(c);
     }
-  }
-  return 0;
-}
 
-static int cmd_led_color(int argc, char **argv) {
-  if (argc < 4) {
-    printf("Usage: led_color <device_id> <panel_id> <color_index (0-6)>\n");
-    return 0;
-  }
-  int deviceIdParam = atoi(argv[1]);
-  int panelParam = atoi(argv[2]);
-  int color = atoi(argv[3]);
-
-  int startDev = (deviceIdParam == 0) ? 1 : deviceIdParam;
-  int endDev = (deviceIdParam == 0) ? 2 : deviceIdParam;
-  int startPanel = (panelParam == 0) ? 1 : panelParam;
-  int endPanel = (panelParam == 0) ? 2 : panelParam;
-
-  for (int d = startDev; d <= endDev; d++) {
-    for (int p = startPanel; p <= endPanel; p++) {
-      ESP_LOGI(TAG_DISPLAY, "Sending Color %d to Device %d, Panel %d", color, d,
-               p);
-      sendDisplayColor(d, p, color);
-      vTaskDelay(pdMS_TO_TICKS(50));
+    // Insert yellow only after level 3, with 33% chance per level
+    if (g_game_level > 3 && (rand() % 3) == 0) {
+      int yellow_pos = rand() % ((int)g_sequence.size() + 1);
+      g_sequence.insert(g_sequence.begin() + yellow_pos, GameColor::YELLOW);
     }
-  }
-  return 0;
-}
 
-static int cmd_led_score(int argc, char **argv) {
-  if (argc < 4) {
-    printf("Usage: led_score <device_id> <score> <heart>\n");
-    return 0;
-  }
-  int deviceIdParam = atoi(argv[1]);
-  int score = atoi(argv[2]);
-  int heart = atoi(argv[3]);
-
-  int startDev = (deviceIdParam == 0) ? 1 : deviceIdParam;
-  int endDev = (deviceIdParam == 0) ? 2 : deviceIdParam;
-
-  for (int d = startDev; d <= endDev; d++) {
-    ESP_LOGI(TAG_DISPLAY, "Sending Score %d, Heart %d to Device %d", score,
-             heart, d);
-    sendDisplayScore(d, score, heart);
-    vTaskDelay(pdMS_TO_TICKS(50));
-  }
-  return 0;
-}
-
-static int cmd_led_clear(int argc, char **argv) {
-  if (argc < 3) {
-    printf("Usage: led_clear <device_id> <panel_id>\n");
-    return 0;
-  }
-  int deviceIdParam = atoi(argv[1]);
-  int panelParam = atoi(argv[2]);
-
-  int startDev = (deviceIdParam == 0) ? 1 : deviceIdParam;
-  int endDev = (deviceIdParam == 0) ? 2 : deviceIdParam;
-  int startPanel = (panelParam == 0) ? 1 : panelParam;
-  int endPanel = (panelParam == 0) ? 2 : panelParam;
-
-  if (deviceIdParam == 0) {
-    g_display_score = 0;
-    g_display_hearts = 0;
-  }
-
-  for (int d = startDev; d <= endDev; d++) {
-    sendDisplayScore(d, 0, 0); // push 0s to the display score
-    vTaskDelay(pdMS_TO_TICKS(50));
-    for (int p = startPanel; p <= endPanel; p++) {
-      ESP_LOGI(TAG_DISPLAY, "Clearing Device %d, Panel %d", d, p);
-      clearDisplay(d, p);
-      vTaskDelay(pdMS_TO_TICKS(50));
+    // Build recall_indices (skip yellow)
+    g_recall_indices.clear();
+    for (int i = 0; i < (int)g_sequence.size(); i++) {
+      if (g_sequence[i] != GameColor::YELLOW) {
+        g_recall_indices.push_back(i);
+      }
     }
-  }
-  return 0;
-}
 
-static int cmd_led_init(int argc, char **argv) {
-  printf("Sending RS-485 bridge configuration to G0 (9600 8N1)...\n");
-  configureRS485Bridge();
-  return 0;
-}
+    char lvlBuf[16];
+    snprintf(lvlBuf, sizeof(lvlBuf), "LV %d", g_game_level);
+    showGameText(lvlBuf);
+    vTaskDelay(pdMS_TO_TICKS(1000));
 
-static int cmd_inout_init(int argc, char **argv) {
-  printf("Initializing INOUT modules...\n");
-  initInOutModule(BUTTON_1_SLOT);
-  vTaskDelay(pdMS_TO_TICKS(100));
-  initInOutModule(BUTTON_2_SLOT);
-  return 0;
-}
+    // ── SHOW SEQUENCE ──
+    g_game_state = GameState::SHOW_SEQUENCE;
+    g_seq_show_idx = 0;
 
-static int cmd_led_pattern(int argc, char **argv) {
-  if (argc < 2) {
-    printf("Usage: led_pattern <type>\n");
-    printf("Types:");
-    for (int i = 0; i < NUM_LED_MODES; i++) {
-      printf(" %s", g_led_modes[i].name);
+    ESP_LOGI(TAG_GAME, "Showing sequence (total=%d, rgb=%d, hold=%dms)",
+             (int)g_sequence.size(), g_game_level, holdMs());
+
+    bool show_aborted = false;
+    g_early_press = false; // Reset early-press flag
+    for (int i = 0; i < (int)g_sequence.size(); i++) {
+      if (g_game_state == GameState::MAIN_MENU || g_game_state == GameState::GAME_OVER) {
+        show_aborted = true;
+        break;
+      }
+      if (g_early_press) {
+        show_aborted = true;
+        break;
+      } // Button pressed during sequence
+
+      g_seq_show_idx = i;
+      GameColor color = g_sequence[i];
+
+      if (color == GameColor::YELLOW) {
+        // Show yellow on LED
+        setGameLed(GameColor::YELLOW);
+
+        // Enter yellow bonus window
+        g_yellow_pressed = false;
+        g_yellow_deadline_us =
+            esp_timer_get_time() + (int64_t)YELLOW_WINDOW_MS * 1000;
+        g_game_state = GameState::YELLOW_WINDOW;
+
+        ESP_LOGI(TAG_GAME, "YELLOW WINDOW OPEN (1s)");
+
+        // Wait for the window duration
+        vTaskDelay(pdMS_TO_TICKS(YELLOW_WINDOW_MS));
+
+        g_game_state = GameState::SHOW_SEQUENCE; // close window
+
+        if (g_yellow_pressed) {
+          int yellow_pts = g_game_level * 100;
+          g_game_score += yellow_pts;
+          // Restore a heart (max 4)
+          if (g_game_hearts < STARTING_HEARTS) {
+            g_game_hearts++;
+            ESP_LOGI(TAG_GAME, "YELLOW BONUS! +%d pts, +1 heart (hearts=%d)",
+                     yellow_pts, g_game_hearts);
+          } else {
+            ESP_LOGI(TAG_GAME, "YELLOW BONUS! +%d pts (hearts already max)",
+                     yellow_pts);
+          }
+          updateGameDisplay();
+          char yBuf[8];
+          snprintf(yBuf, sizeof(yBuf), "+%d", yellow_pts);
+          showGameText(yBuf);
+        }
+
+        // Brief gap after yellow
+        setGameLedOff();
+        vTaskDelay(pdMS_TO_TICKS(GAP_MS));
+      } else {
+        // Show non-yellow color
+        setGameLed(color);
+        vTaskDelay(pdMS_TO_TICKS(holdMs()));
+
+        // Gap
+        setGameLedOff();
+        vTaskDelay(pdMS_TO_TICKS(GAP_MS));
+      }
     }
-    printf("\n");
-    return 1;
-  }
 
-  const char *pattern = argv[1];
-  int found = -1;
-  for (int i = 0; i < NUM_LED_MODES; i++) {
-    if (strcmp(pattern, g_led_modes[i].name) == 0) {
-      found = i;
+    if (show_aborted) {
+      // Check if it was an early button press (not a game stop)
+      if (g_early_press && (g_game_state != GameState::MAIN_MENU && g_game_state != GameState::GAME_OVER)) {
+        ESP_LOGW(TAG_GAME, "Button pressed during sequence! Round fail.");
+        g_early_press = false;
+        // Fall through to round fail logic below
+        g_game_state = GameState::ROUND_FAIL;
+        g_game_hearts--;
+        g_game_score -= POINTS_WRONG;
+        if (g_game_score < 0)
+          g_game_score = 0;
+
+        playWrongAnimation();
+        showGameText("EARLY");
+        updateGameDisplay();
+        vTaskDelay(pdMS_TO_TICKS(FAIL_ANIM_MS));
+        setGameLedOff();
+
+        if (g_game_hearts <= 0) {
+          g_game_state = GameState::GAME_OVER;
+          ESP_LOGW(TAG_GAME, "=== GAME OVER === Final Score: %d", g_game_score);
+          showGameText("GAME OVER");
+          updateGameDisplay();
+          playWrongAnimation();
+          vTaskDelay(pdMS_TO_TICKS(3000));
+          setGameLedOff();
+          break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        continue; // Restart same level
+      }
       break;
     }
-  }
-  if (found < 0) {
-    printf("Unknown pattern type. Available:");
-    for (int i = 0; i < NUM_LED_MODES; i++) {
-      printf(" %s", g_led_modes[i].name);
-    }
-    printf("\n");
-    return 1;
-  }
 
-  g_led_mode_idx = found;
-  printf("Sending '%s' LED pattern to INOUT Module Slot 1...\n",
-         g_led_modes[found].name);
-  sendLedPattern(g_led_mode_idx, g_led_palette[g_led_color_idx]);
-  return 0;
-}
-
-static int cmd_inout_pwm(int argc, char **argv) {
-  if (argc < 3) {
-    printf("Usage: inout_pwm <channel 1-4> <duty_cycle> [frequency_hz]\n");
-    return 0;
-  }
-  int channel = atoi(argv[1]);
-  double duty = atof(argv[2]);
-  int freq = 50;
-  if (argc >= 4) {
-    freq = atoi(argv[3]);
-  }
-
-  std::uint32_t msgId = g_messageId++;
-  DynamicJsonDocument doc(512);
-  JsonObject meta = doc.createNestedObject("meta");
-  meta["subject"] = "configuration";
-  meta["version"] = 1;
-  meta["message_id"] = msgId;
-
-  JsonObject data = doc.createNestedObject("data");
-  JsonObject ls = data.createNestedObject("level_shifter");
-  std::string chName = "channel_" + std::to_string(channel);
-  JsonObject chObj = ls.createNestedObject(chName);
-
-  chObj["mode"] = "pwm";
-  chObj["frequency"] = freq;
-  chObj["duty_cycle"] = duty;
-
-  std::string json;
-  serializeJson(doc, json);
-
-  printf("Sending PWM command to INOUT slot %d, channel %d (%.2f%%, %dHz)...\n",
-         LED_INOUT_SLOT, channel, duty, freq);
-  Infinia.sendMessageToSlave(LED_INOUT_SLOT, std::move(json));
-
-  return 0;
-}
-
-static int cmd_servo(int argc, char **argv) {
-  if (argc < 2) {
-    printf("Usage: servo <angle 0-180> [channel 1-4]\n");
-    return 0;
-  }
-  int angle = atoi(argv[1]);
-  if (angle < 0)
-    angle = 0;
-  if (angle > 180)
-    angle = 180;
-
-  int channel = 1;
-  if (argc >= 3) {
-    channel = atoi(argv[2]);
-  }
-
-  // SG90 from diagram: 0.5ms = 0°, 2.5ms = 180°
-  // pulse_ms = 0.5 + (angle / 180.0) * 2.0
-  // duty_cycle = (pulse_ms / 20.0) * 100.0 = pulse_ms * 5.0
-  double pulse_ms = 0.5 + (angle / 180.0) * 2.0;
-  double duty_cycle = pulse_ms * 5.0;
-
-  printf("Setting Servo on INOUT slot %d, Channel %d to %d degrees (%.2f%% "
-         "duty cycle, %.2fms pulse)...\n",
-         LED_INOUT_SLOT, channel, angle, duty_cycle, pulse_ms);
-
-  std::uint32_t msgId = g_messageId++;
-  DynamicJsonDocument doc(512);
-  JsonObject meta = doc.createNestedObject("meta");
-  meta["subject"] = "configuration";
-  meta["version"] = 1;
-  meta["message_id"] = msgId;
-
-  JsonObject data = doc.createNestedObject("data");
-  JsonObject ls = data.createNestedObject("level_shifter");
-  std::string chName = "channel_" + std::to_string(channel);
-  JsonObject chObj = ls.createNestedObject(chName);
-
-  chObj["mode"] = "pwm";
-  chObj["frequency"] = 50;
-  chObj["duty_cycle"] = duty_cycle;
-
-  std::string json;
-  serializeJson(doc, json);
-
-  Infinia.sendMessageToSlave(LED_INOUT_SLOT, std::move(json));
-
-  return 0;
-}
-
-// Send raw hex bytes through the RS-485 bridge (for debugging)
-static int cmd_led_rawhex(int argc, char **argv) {
-  if (argc < 2) {
-    printf("Usage: led_rawhex <hex_string>\n");
-    printf("Example: led_rawhex AA0106020120202020E755\n");
-    return 0;
-  }
-  std::string hex = argv[1];
-  printf("Sending raw hex to RS-485: %s (%d bytes)\n", hex.c_str(),
-         (int)hex.size() / 2);
-  sendRS485Hex(hex);
-  return 0;
-}
-
-// Sweep device IDs 0-5 to find which one the display responds to
-static int cmd_led_devtest(int argc, char **argv) {
-  printf("\n=== Device ID Sweep (sending 'TEST' to panel 1) ===\n");
-  for (int devId = 0; devId <= 5; devId++) {
-    printf("Trying Device ID %d...\n", devId);
-    sendDisplayText(devId, 1, "TEST");
-    vTaskDelay(pdMS_TO_TICKS(500)); // pause so display has time
-  }
-  printf("Done. Did you see anything on the display?\n");
-  return 0;
-}
-
-static bool g_scan_found = false;
-static void OnModbusScan(std::uint8_t slave_id, std::string_view msg) {
-  if (msg.find("configuration_ack") != std::string_view::npos) {
-    g_scan_found = true;
-  }
-}
-
-static int cmd_led_scan(int argc, char **argv) {
-  printf("\n=== Scanning for Modbus Relay Module ===\n");
-  int ids_to_try[] = {1, 2, 3, 4, 5, 128, 129, 130, 131, 132};
-
-  for (int id : ids_to_try) {
-    printf("Pinging Slave ID %d... ", id);
-    fflush(stdout);
-
-    // Register temporarily
-    Infinia.configureModbusSlave(
-        id, inf_sdk_types::ModbusSlaveMcuType::STM32G0B0, OnModbusScan);
-    vTaskDelay(pdMS_TO_TICKS(100));
-
-    // Send a harmless config message
-    DynamicJsonDocument doc(256);
-    JsonObject meta = doc.createNestedObject("meta");
-    meta["subject"] = "configuration";
-    meta["config_type"] = "rs485";
-    meta["version"] = 1;
-    meta["message_id"] = 999;
-    JsonObject cfg = doc.createNestedObject("config");
-    cfg["baudrate"] = 9600;
-    cfg["parity"] = "none";
-    cfg["stop_bits"] = 1;
-    cfg["data_bits"] = 8;
-    std::string json;
-    serializeJson(doc, json);
-
-    g_scan_found = false;
-    Infinia.sendMessageToSlave(id, std::move(json));
-
-    // Wait up to 1 second for ACK
-    for (int i = 0; i < 10; i++) {
-      vTaskDelay(pdMS_TO_TICKS(100));
-      if (g_scan_found)
-        break;
-    }
-
-    if (g_scan_found) {
-      printf("FOUND!\n\n");
-      printf(">>> SUCCESS: Relay Module detected at Slave ID %d <<<\n", id);
-      printf(
-          "Please change 'DISPLAY_SLAVE_ID' at the top of the file to %d!\n\n",
-          id);
-      return 0;
+    // ── WAIT FOR INPUT (recall phase) ──
+    // User only needs to recall non-yellow colors in order
+    if (g_recall_indices.empty()) {
+      // Entire sequence was yellow — auto-win this round
+      ESP_LOGI(TAG_GAME, "All-yellow round — auto win!");
     } else {
-      printf("Timeout\n");
+      g_game_state = GameState::WAIT_INPUT;
+      g_seq_input_idx = 0;
+
+      char goBuf[16];
+      snprintf(goBuf, sizeof(goBuf), "LV%d GO!", g_game_level);
+      showGameText(goBuf);
+
+      ESP_LOGI(TAG_GAME, "Waiting for %d button presses...",
+               (int)g_recall_indices.size());
+
+      bool round_ok = true;
+      bool was_stopped = false;
+
+      while (g_seq_input_idx < (int)g_recall_indices.size()) {
+        // Wait for notification from button handler (timeout = 10s)
+        uint32_t bits = 0;
+        BaseType_t got = xTaskNotifyWait(
+            0, NOTIFY_CORRECT_PRESS | NOTIFY_WRONG_PRESS | NOTIFY_GAME_STOP,
+            &bits, pdMS_TO_TICKS(INPUT_TIMEOUT_MS));
+
+        if (!got || (bits & NOTIFY_GAME_STOP)) {
+          // Timeout or game stopped
+          if (bits & NOTIFY_GAME_STOP) {
+            was_stopped = true;
+          } else {
+            ESP_LOGW(TAG_GAME, "Input timeout!");
+            showGameText("TIME");
+          }
+          round_ok = false;
+          break;
+        }
+
+        if (bits & NOTIFY_WRONG_PRESS) {
+          round_ok = false;
+          break;
+        }
+
+        if (bits & NOTIFY_CORRECT_PRESS) {
+          // g_seq_input_idx already advanced by the button handler
+          ESP_LOGI(TAG_GAME, "Correct! (%d/%d)", g_seq_input_idx,
+                   (int)g_recall_indices.size());
+        }
+      }
+
+      if (was_stopped)
+        break;
+
+      if (!round_ok) {
+        // ── ROUND FAIL ──
+        g_game_state = GameState::ROUND_FAIL;
+        g_game_hearts--;
+        g_game_score -= POINTS_WRONG;
+        if (g_game_score < 0)
+          g_game_score = 0;
+
+        ESP_LOGW(TAG_GAME, "WRONG! Hearts=%d Score=%d", g_game_hearts,
+                 g_game_score);
+
+        playWrongAnimation();
+        showGameText("WRONG!");
+        updateGameDisplay();
+        vTaskDelay(pdMS_TO_TICKS(FAIL_ANIM_MS));
+        setGameLedOff();
+
+        if (g_game_hearts <= 0) {
+          // ── GAME OVER ──
+          g_game_state = GameState::GAME_OVER;
+          ESP_LOGW(TAG_GAME, "=== GAME OVER === Final Score: %d", g_game_score);
+          showGameText("GAME OVER");
+          updateGameDisplay();
+
+          // Dramatic off
+          playWrongAnimation();
+          vTaskDelay(pdMS_TO_TICKS(3000));
+          setGameLedOff();
+
+          break;
+        }
+
+        // Restart same round length
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        continue; // re-generate sequence at same g_game_level
+      }
     }
+
+    // ── ROUND WIN ──
+    if (g_game_state == GameState::MAIN_MENU || g_game_state == GameState::GAME_OVER)
+      break;
+
+    g_game_state = GameState::ROUND_WIN;
+    int round_pts = g_game_level * 100;
+    g_game_score += round_pts;
+    ESP_LOGI(TAG_GAME, "Round %d complete! +%d pts, Score=%d", g_game_level,
+             round_pts, g_game_score);
+
+    playWinAnimation();
+    char winBuf[8];
+    snprintf(winBuf, sizeof(winBuf), "+%d", round_pts);
+    showGameText(winBuf);
+    updateGameDisplay();
+    vTaskDelay(pdMS_TO_TICKS(WIN_ANIM_MS));
+    setGameLedOff();
+
+    g_game_level++;
+    vTaskDelay(pdMS_TO_TICKS(500));
   }
 
-  printf("\nFailed to find module. Make sure it is plugged into the board "
-         "correctly and the flexy baseboard has power!\n");
-  return 0;
+  ESP_LOGI(TAG_GAME, "Game task exiting.");
+  setGameLedOff();
+  if (g_game_state != GameState::GAME_OVER) {
+    g_game_state = GameState::MAIN_MENU;
+    showMainMenu();
+  }
+  g_game_task_handle = nullptr;
+  vTaskDelete(nullptr);
 }
 
-static void register_led_console_commands() {
-  esp_console_cmd_t txt_cmd = {.command = "led_text",
-                               .help = "Send text to LED display panel",
-                               .hint = "<device_id> <panel_id> <text>",
-                               .func = &cmd_led_text,
-                               .argtable = nullptr};
-  esp_console_cmd_register(&txt_cmd);
 
-  esp_console_cmd_t color_cmd = {.command = "led_color",
-                                 .help = "Change panel color",
-                                 .hint = "<device_id> <panel_id> <color_index>",
-                                 .func = &cmd_led_color,
-                                 .argtable = nullptr};
-  esp_console_cmd_register(&color_cmd);
-
-  esp_console_cmd_t score_cmd = {.command = "led_score",
-                                 .help = "Update LED score display",
-                                 .hint = "<device_id> <score> <heart>",
-                                 .func = &cmd_led_score,
-                                 .argtable = nullptr};
-  esp_console_cmd_register(&score_cmd);
-
-  esp_console_cmd_t clear_cmd = {.command = "led_clear",
-                                 .help = "Clear LED display panel",
-                                 .hint = "<device_id> <panel_id>",
-                                 .func = &cmd_led_clear,
-                                 .argtable = nullptr};
-  esp_console_cmd_register(&clear_cmd);
-
-  esp_console_cmd_t init_cmd = {
-      .command = "led_init",
-      .help = "Re-initialize STM32G0 RS-485 bridge (sends configuration)",
-      .hint = "",
-      .func = &cmd_led_init,
-      .argtable = nullptr};
-  esp_console_cmd_register(&init_cmd);
-
-  esp_console_cmd_t scan_cmd = {
-      .command = "led_scan",
-      .help = "Scan Modbus addresses to automatically find the relay module",
-      .hint = "",
-      .func = &cmd_led_scan,
-      .argtable = nullptr};
-  esp_console_cmd_register(&scan_cmd);
-
-  esp_console_cmd_t rawhex_cmd = {
-      .command = "led_rawhex",
-      .help = "Send raw hex string through RS-485 bridge (debug)",
-      .hint = "<hex_string>",
-      .func = &cmd_led_rawhex,
-      .argtable = nullptr};
-  esp_console_cmd_register(&rawhex_cmd);
-
-  esp_console_cmd_t devtest_cmd = {
-      .command = "led_devtest",
-      .help = "Sweep device IDs 0-5 to find the display",
-      .hint = "",
-      .func = &cmd_led_devtest,
-      .argtable = nullptr};
-  esp_console_cmd_register(&devtest_cmd);
-
-  esp_console_cmd_t inout_init_cmd = {
-      .command = "inout_init",
-      .help = "Initialize INOUT modules to read buttons",
-      .hint = "",
-      .func = &cmd_inout_init,
-      .argtable = nullptr};
-  esp_console_cmd_register(&inout_init_cmd);
-
-  esp_console_cmd_t led_pattern_cmd = {
-      .command = "led_pattern",
-      .help = "Start Addressable LED pattern on INOUT slot 1",
-      .hint = "<solid|blink|knight_rider>",
-      .func = &cmd_led_pattern,
-      .argtable = nullptr};
-  esp_console_cmd_register(&led_pattern_cmd);
-
-  esp_console_cmd_t inout_pwm_cmd = {
-      .command = "inout_pwm",
-      .help = "Set raw PWM duty cycle on an INOUT level shifter channel",
-      .hint = "<channel 1-4> <duty_cycle> [frequency_hz]",
-      .func = &cmd_inout_pwm,
-      .argtable = nullptr};
-  esp_console_cmd_register(&inout_pwm_cmd);
-
-  esp_console_cmd_t servo_cmd = {
-      .command = "servo",
-      .help = "Set servo angle (0-180) on an INOUT level shifter channel",
-      .hint = "<angle 0-180> [channel 1-4]",
-      .func = &cmd_servo,
-      .argtable = nullptr};
-  esp_console_cmd_register(&servo_cmd);
-}
 
 // --------------- Init Task ---------------
 // Used to configure the bridge once after boot
@@ -726,12 +707,40 @@ extern "C" void LedInitTask(void *arg) {
   vTaskDelay(pdMS_TO_TICKS(5000)); // wait longer for STM32G0 to fully boot
   configureRS485Bridge();
   vTaskDelay(pdMS_TO_TICKS(500));
+  // Button modules (slots 7 & 8)
   initInOutModule(BUTTON_1_SLOT);
   vTaskDelay(pdMS_TO_TICKS(500));
   initInOutModule(BUTTON_2_SLOT);
+  vTaskDelay(pdMS_TO_TICKS(500));
   vTaskDelete(nullptr);
 }
 
+// --------------- Zigbee Callback ---------------
+#if ENABLE_ZIGBEE_EXAMPLE
+static void OnZigbeeMessage(const ArduinoJson::JsonObjectConst &doc) {
+  const char *deviceName = doc["meta"]["deviceName"] | "unknown";
+  const char *msgType = doc["meta"]["messageType"] | "unknown";
+
+  ESP_LOGI("ZIGBEE", "Received message from %s (type: %s)", deviceName,
+           msgType);
+
+  JsonObjectConst data = doc["data"];
+  if (!data.isNull()) {
+    if (data.containsKey("temperature")) {
+      float temp = data["temperature"].as<float>();
+      ESP_LOGI("ZIGBEE", "-> Temperature: %.2f C", temp);
+    }
+    if (data.containsKey("humidity")) {
+      float hum = data["humidity"].as<float>();
+      ESP_LOGI("ZIGBEE", "-> Humidity: %.2f %%", hum);
+    }
+    if (data.containsKey("battery")) {
+      float bat = data["battery"].as<float>();
+      ESP_LOGI("ZIGBEE", "-> Battery: %.2f %%", bat);
+    }
+  }
+}
+#endif
 // --------------- Main entry point ---------------
 
 extern "C" void app_main(void) {
@@ -742,6 +751,11 @@ extern "C" void app_main(void) {
 #endif
 
   Infinia.configure();
+
+#if ENABLE_ZIGBEE_EXAMPLE
+  // Enable Zigbee with our callback for the temperature sensor
+  Infinia.enableZigbee(OnZigbeeMessage);
+#endif
 
   // Initialize Modbus slave tracking for the STM32G0 Relay module
   Infinia.configureModbusSlave(DISPLAY_SLOT,
@@ -760,33 +774,13 @@ extern "C" void app_main(void) {
                                inf_sdk_types::ModbusSlaveMcuType::STM32G0B0,
                                OnModbusMessage);
 
-  // Register the custom CLI commands
-  register_led_console_commands();
-
   // Run the initialization task (configures bridge params)
   xTaskCreatePinnedToCore(&LedInitTask, "LedInit", 4096, nullptr, 5, nullptr,
                           0);
 
-  // Print helpful guide
-  vTaskDelay(pdMS_TO_TICKS(100)); // slight delay so it prints over log noise
-  printf("\n=== RS-485 FLEX Y CONSOLE READY ===\n");
-  printf("Available commands (type 'help' to see all):\n");
-  printf("  led_scan     (find physical Modbus Slave ID)\n");
-  printf("  led_init     (re-send RS-485 bridge config)\n");
-  printf("  inout_init   (configure INOUT modules for buttons)\n");
-  printf("  inout_pwm    <channel 1-4> <duty_cycle> [freq]  (Level shifter "
-         "PWM)\n");
-  printf(
-      "  servo        <angle 0-180> [channel 1-4]        (Drive SG90 servo)\n");
-  printf("  led_pattern  <solid|blink|knight_rider>         (WS2812 LED "
-         "patterns)\n");
-  printf("  led_text     <device_id> <panel_id> <text>      (0 = All)\n");
-  printf("  led_color    <device_id> <panel_id> <0-6>       (0 = All)\n");
-  printf("  led_score    <device_id> <score> <heart>        (0 = All)\n");
-  printf("  led_clear    <device_id> <panel_id>             (0 = All)\n");
-  printf("  led_devtest  (sweep device IDs 0-5)\n");
-  printf("  led_rawhex   <hex> (send raw bytes)\n");
-  printf("===================================\n\n");
+  // Wait a bit and show main menu
+  vTaskDelay(pdMS_TO_TICKS(1000));
+  showMainMenu();
 
   while (true) {
     vTaskDelay(portMAX_DELAY);
@@ -839,28 +833,107 @@ void OnModbusMessage(std::uint8_t slave_id, std::string_view msg) {
 
             // Execute actions only when button is PRESSED ("high")
             if (strcmp(state, "high") == 0) {
-              if (button_num == 1) { // Clear all panels
-                for (int d = 1; d <= 2; d++) {
-                  for (int p = 1; p <= 2; p++) {
-                    clearDisplay(d, p);
+
+              // ── Button 2: Start game ──
+              if (button_num == 2) {
+                if (g_game_state == GameState::MAIN_MENU || g_game_state == GameState::GAME_OVER) {
+                  if (g_game_task_handle == nullptr) {
+                    g_game_state = GameState::SHOW_SEQUENCE;
+                    xTaskCreatePinnedToCore(&GameTask, "SimonSays", 8192,
+                                            nullptr, 5, &g_game_task_handle, 0);
+                    ESP_LOGI(TAG_GAME, "Game started via Button 2");
                   }
                 }
-              } else if (button_num ==
-                         2) { // Cycle panel color for all 4 panels
-                g_screen_color_idx = (g_screen_color_idx + 1) % 7;
-                for (int d = 1; d <= 2; d++) {
-                  for (int p = 1; p <= 2; p++) {
-                    sendDisplayColor(d, p, g_screen_color_idx);
+              }
+
+              // ── Button 3: Return to Main Menu (Stop/Clear) ──
+              else if (button_num == 3) {
+                if (g_game_state == GameState::GAME_OVER) {
+                  g_game_state = GameState::MAIN_MENU;
+                  showMainMenu();
+                  ESP_LOGI(TAG_GAME, "Returned to Main Menu from Game Over");
+                } else if (g_game_state != GameState::MAIN_MENU) {
+                  g_game_state = GameState::MAIN_MENU;
+                  if (g_game_task_handle) {
+                    xTaskNotify(g_game_task_handle, NOTIFY_GAME_STOP, eSetBits);
+                  } else {
+                    showMainMenu();
+                  }
+                  ESP_LOGI(TAG_GAME, "Game stopped via Button 3");
+                }
+              }
+
+              // ── GAME MODE ──
+              else if (g_game_state != GameState::MAIN_MENU && g_game_state != GameState::GAME_OVER) {
+
+                // Button 1: Yellow bonus press during YELLOW_WINDOW
+                if (button_num == 1) {
+                  if (g_game_state == GameState::YELLOW_WINDOW) {
+                    int64_t now_us = esp_timer_get_time();
+                    if (now_us <= g_yellow_deadline_us) {
+                      g_yellow_pressed = true;
+                      ESP_LOGI(TAG_GAME, "Yellow bonus pressed (btn 1)!");
+                    } else {
+                      ESP_LOGW(TAG_GAME, "Yellow press too late (btn 1)");
+                    }
                   }
                 }
-              } else if (button_num == 3) { // "olmus" on screen 1, panel 2
-                sendDisplayText(1, 2, "olmus");
-              } else if (button_num == 4) { // "nasil" on screen 1, panel 1
-                sendDisplayText(1, 1, "nasil");
-              } else if (button_num == 5) { // "bey" on screen 2, panel 2
-                sendDisplayText(2, 2, "bey");
-              } else if (button_num == 6) { // "Tugay" on screen 2, panel 1
-                sendDisplayText(2, 1, "Tugay");
+
+                // Color buttons (4=Green, 5=Red, 6=Blue)
+                else if (button_num >= 4 && button_num <= 6) {
+                  // If sequence is still playing, it's an early press = fail
+                  if (g_game_state == GameState::SHOW_SEQUENCE) {
+                    g_early_press = true;
+                    ESP_LOGW(TAG_GAME, "Early press during sequence (btn %d)!",
+                             button_num);
+                  }
+                  // During WAIT_INPUT, normal color matching
+                  else if (g_game_state == GameState::WAIT_INPUT) {
+                    // Map button → GameColor
+                    GameColor pressed;
+                    if (button_num == 4)
+                      pressed = GameColor::GREEN;
+                    else if (button_num == 5)
+                      pressed = GameColor::RED;
+                    else
+                      pressed = GameColor::BLUE; // button 6
+
+                    // What color is expected?
+                    int recall_pos = g_seq_input_idx;
+                    if (recall_pos < (int)g_recall_indices.size()) {
+                      int seq_idx = g_recall_indices[recall_pos];
+                      GameColor expected = g_sequence[seq_idx];
+
+                      if (pressed == expected) {
+                        g_game_score += 50;
+                        g_seq_input_idx++;
+                        ESP_LOGI(TAG_GAME,
+                                 "CORRECT (btn%d) +50 pts score=%d (%d/%d)",
+                                 button_num, g_game_score, g_seq_input_idx,
+                                 (int)g_recall_indices.size());
+                        updateGameDisplay();
+
+                        // Brief color flash feedback
+                        setGameLed(pressed);
+                        vTaskDelay(pdMS_TO_TICKS(150));
+                        setGameLedOff();
+
+                        if (g_game_task_handle) {
+                          xTaskNotify(g_game_task_handle, NOTIFY_CORRECT_PRESS,
+                                      eSetBits);
+                        }
+                      } else {
+                        ESP_LOGW(TAG_GAME,
+                                 "WRONG (btn%d) expected color %d got %d",
+                                 button_num, (int)expected, (int)pressed);
+                        if (g_game_task_handle) {
+                          xTaskNotify(g_game_task_handle, NOTIFY_WRONG_PRESS,
+                                      eSetBits);
+                        }
+                      }
+                    }
+                  } // end WAIT_INPUT
+                } // end color buttons (4-6)
               }
             }
           }
@@ -875,11 +948,11 @@ void OnModbusMessage(std::uint8_t slave_id, std::string_view msg) {
     ESP_LOGW(TAG_DISPLAY, "%s", restart_msg);
 
     if (slave_id == DISPLAY_HW_ID) {
-      configureRS485Bridge();
+      // configureRS485Bridge();
     } else if (slave_id == BUTTON_1_HW_ID) {
-      initInOutModule(BUTTON_1_SLOT);
+      // initInOutModule(BUTTON_1_SLOT);
     } else if (slave_id == BUTTON_2_HW_ID) {
-      initInOutModule(BUTTON_2_SLOT);
+      // initInOutModule(BUTTON_2_SLOT);
     }
   }
 }
